@@ -1,0 +1,254 @@
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.__SnowballAimCleanup) == "function" then
+    pcall(env.__SnowballAimCleanup)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Stats = game:GetService("Stats")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+
+env.SnowballAimCFG = {
+    LobbyOnly = true,
+    RequireSnowballTool = true,
+    TargetPart = "Head",
+    MaxRange = 160,
+    MaxFOV = 320,
+    WallCheck = true,
+    Prediction = true,
+    ProjectileSpeed = 120,
+    GravityComp = 0,
+}
+
+local cfg = env.SnowballAimCFG
+local alive = true
+local restored = {}
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.RespectCanCollide = true
+rayParams.IgnoreWater = true
+
+local function hasActiveMap()
+    local mapRoot = Workspace:FindFirstChild("Map")
+    local ingame = mapRoot and mapRoot:FindFirstChild("Ingame")
+    return ingame ~= nil and ingame:FindFirstChild("Map") ~= nil
+end
+
+local function isInMatch(char)
+    if not (char and char.Parent and hasActiveMap()) then return false end
+    local pf = Workspace:FindFirstChild("Players")
+    if not pf then return false end
+    local surv = pf:FindFirstChild("Survivors")
+    local kill = pf:FindFirstChild("Killers")
+    return (surv ~= nil and char:IsDescendantOf(surv)) or (kill ~= nil and char:IsDescendantOf(kill))
+end
+
+local function isHoldingSnowball(char)
+    if not cfg.RequireSnowballTool then return true end
+    for _, child in ipairs(char:GetChildren()) do
+        if child:IsA("Tool") then
+            local n = child.Name:lower()
+            if n:find("snow", 1, true) or n:find("ball", 1, true) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function isActive()
+    if not alive then return false end
+    local char = LocalPlayer.Character
+    if not char then return false end
+    if cfg.LobbyOnly and isInMatch(char) then return false end
+    return isHoldingSnowball(char)
+end
+
+local function getPing()
+    local ok, val = pcall(function()
+        return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    return (ok and type(val) == "number" and val > 0) and math.clamp(val / 1000, 0, 0.25) or 0.06
+end
+
+local function hasLOS(origin, targetPos, targetChar)
+    if not cfg.WallCheck then return true end
+    local diff = targetPos - origin
+    if diff.Magnitude < 1 then return true end
+    rayParams.FilterDescendantsInstances = { LocalPlayer.Character, targetChar }
+    return Workspace:Raycast(origin, diff, rayParams) == nil
+end
+
+local function getTargetPart(char)
+    local p = char:FindFirstChild(cfg.TargetPart or "Head") or char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+    return (p and p:IsA("BasePart")) and p or nil
+end
+
+local function getBestTarget()
+    local myChar = LocalPlayer.Character
+    local myRoot = myChar and (myChar:FindFirstChild("Head") or myChar:FindFirstChild("HumanoidRootPart"))
+    local cam = Workspace.CurrentCamera
+    if not (myRoot and cam) then return nil, nil end
+
+    local vp = cam.ViewportSize
+    local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    local myPos = myRoot.Position
+    local maxRange = cfg.MaxRange or 160
+    local maxFOV = cfg.MaxFOV or 320
+    local checkLobby = cfg.LobbyOnly
+
+    local bestPart, bestChar, bestScore = nil, nil, math.huge
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local char = plr.Character
+            if char and char.Parent and (not checkLobby or not isInMatch(char)) then
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local part = (not hum or hum.Health > 0) and getTargetPart(char) or nil
+                if part then
+                    local dist = (part.Position - myPos).Magnitude
+                    if dist > 0.5 and dist <= maxRange then
+                        local sp, onScreen = cam:WorldToViewportPoint(part.Position)
+                        if onScreen and sp.Z > 0 then
+                            local fovDist = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                            if fovDist <= maxFOV then
+                                local score = fovDist * 0.75 + dist * 0.35 + (hasLOS(myPos, part.Position, char) and 0 or 500)
+                                if score < bestScore then
+                                    bestScore, bestPart, bestChar = score, part, char
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not bestPart then return nil, nil end
+
+    local aimPos = bestPart.Position
+    if cfg.Prediction then
+        local root = bestChar:FindFirstChild("HumanoidRootPart") or bestPart
+        local vel = root.AssemblyLinearVelocity
+        if vel.Magnitude > 100 then vel = Vector3.zero end
+        local dist = (aimPos - myPos).Magnitude
+        local t = math.clamp((dist / math.max(20, cfg.ProjectileSpeed or 120)) + (getPing() * 0.5), 0, 1)
+        local drop = 0.5 * (cfg.GravityComp or 0) * t * t
+        aimPos = aimPos + Vector3.new(vel.X * t, (vel.Y * t * 0.35) + drop, vel.Z * t)
+    end
+
+    return aimPos, bestPart
+end
+
+pcall(function()
+    local mods = ReplicatedStorage:FindFirstChild("Modules")
+    local n1 = mods and mods:FindFirstChild("Network")
+    local n2 = n1 and n1:FindFirstChild("Network")
+    local rf = n2 and n2:FindFirstChild("RemoteFunction")
+    if rf and rf:IsA("RemoteFunction") then
+        local okCb, orig = pcall(function()
+            return typeof(getcallbackvalue) == "function" and getcallbackvalue(rf, "OnClientInvoke") or rf.OnClientInvoke
+        end)
+        local oldInvoke = okCb and orig or nil
+        rf.OnClientInvoke = function(req, ...)
+            if req == "GetMousePosition" and isActive() then
+                local pos = getBestTarget()
+                if pos then return pos end
+            end
+            if oldInvoke then return oldInvoke(req, ...) end
+        end
+        restored[#restored + 1] = function()
+            if oldInvoke then pcall(function() rf.OnClientInvoke = oldInvoke end) end
+        end
+    end
+end)
+
+pcall(function()
+    local sys = ReplicatedStorage:FindFirstChild("Systems")
+    local pl = sys and sys:FindFirstChild("Player")
+    local misc = pl and pl:FindFirstChild("Miscellaneous")
+    local modInst = misc and misc:FindFirstChild("GetPlayerMousePosition")
+    if not modInst then return end
+    local mod = require(modInst)
+    if type(mod) ~= "table" then return end
+
+    if type(mod.GetMousePos) == "function" then
+        local origPos = mod.GetMousePos
+        mod.GetMousePos = function(self, ...)
+            if isActive() then
+                local pos = getBestTarget()
+                if pos then return pos end
+            end
+            return origPos(self, ...)
+        end
+        restored[#restored + 1] = function() mod.GetMousePos = origPos end
+    end
+
+    if type(mod.GetCameraCFrame) == "function" then
+        local origCam = mod.GetCameraCFrame
+        mod.GetCameraCFrame = function(self, ...)
+            if isActive() then
+                local pos = getBestTarget()
+                local cam = Workspace.CurrentCamera
+                if pos and cam and (pos - cam.CFrame.Position).Magnitude > 0.1 then
+                    return CFrame.lookAt(cam.CFrame.Position, pos)
+                end
+            end
+            return origCam(self, ...)
+        end
+        restored[#restored + 1] = function() mod.GetCameraCFrame = origCam end
+    end
+end)
+
+pcall(function()
+    local mods = ReplicatedStorage:FindFirstChild("Modules")
+    local utils = mods and mods:FindFirstChild("Utilities")
+    local utilInst = utils and utils:FindFirstChild("Util")
+    if not utilInst then return end
+    local util = require(utilInst)
+    if type(util) == "table" and type(util.GetPlayerMousePosition) == "function" then
+        local origUtil = util.GetPlayerMousePosition
+        local function hooked(self, plr, ...)
+            if (plr == nil or plr == LocalPlayer) and isActive() then
+                local pos = getBestTarget()
+                if pos then return pos end
+            end
+            return origUtil(self, plr, ...)
+        end
+        if typeof(hookfunction) == "function" then
+            local okH, oldFn = pcall(hookfunction, origUtil, hooked)
+            if okH and type(oldFn) == "function" then
+                origUtil = oldFn
+                restored[#restored + 1] = function() pcall(hookfunction, util.GetPlayerMousePosition, oldFn) end
+            end
+        else
+            util.GetPlayerMousePosition = hooked
+            restored[#restored + 1] = function() util.GetPlayerMousePosition = origUtil end
+        end
+    end
+end)
+
+pcall(function()
+    if typeof(hookmetamethod) ~= "function" then return end
+    local mouse = LocalPlayer:GetMouse()
+    local oldIndex
+    oldIndex = hookmetamethod(game, "__index", function(self, key)
+        if not checkcaller() and self == mouse and (key == "Hit" or key == "Target") and isActive() then
+            local pos, part = getBestTarget()
+            if key == "Hit" and pos then return CFrame.new(pos) end
+            if key == "Target" and part then return part end
+        end
+        return oldIndex(self, key)
+    end)
+    restored[#restored + 1] = function()
+        if oldIndex then pcall(hookmetamethod, game, "__index", oldIndex) end
+    end
+end)
+
+env.__SnowballAimCleanup = function()
+    alive = false
+    for _, fn in ipairs(restored) do pcall(fn) end
+    table.clear(restored)
+end
