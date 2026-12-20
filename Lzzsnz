@@ -5,25 +5,44 @@ end
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 local Stats = game:GetService("Stats")
 local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
 local LocalPlayer = Players.LocalPlayer
 
 env.SnowballAimCFG = {
-    LobbyOnly = true,
-    RequireSnowballTool = true,
+    Enabled = true,
+    LobbyOnly = false,           -- false = also active during a match
+    TargetMode = "All",          -- "All" | "Survivors" | "Killers"
+    RequireSnowballTool = true,  -- only aims while the equipped Tool matches ToolPatterns
+    ToolPatterns = { "snow", "ball" },
     TargetPart = "Head",
-    MaxRange = 160,
-    MaxFOV = 320,
-    WallCheck = true,
+    MaxRange = 160,              -- studs
+    UseFOV = true,
+    MaxFOV = 500,                -- pixels from screen center
+    RequireOnScreen = true,
+    WallCheck = true,            -- hard filter: targets without line of sight are skipped
+    Stickiness = 1.15,           -- keep current target if within 15% of the nearest distance
     Prediction = true,
-    ProjectileSpeed = 120,
-    GravityComp = 0,
+    ProjectileSpeed = 120,       -- UNCALIBRATED
+    GravityComp = 0,             -- UNCALIBRATED
+    Debug = false,
+    Esp = {
+        Enabled = true,          -- drawn in a match only, always off in the lobby
+        MaxDistance = 1500,
+        MaxHighlights = 30,      -- Roblox renders ~31 Highlights at once
+        UpdateInterval = 0.25,
+        FillColor = Color3.fromRGB(120, 220, 255),
+        FillTransparency = 0.6,
+        OutlineColor = Color3.fromRGB(255, 255, 255),
+    },
 }
 
 local cfg = env.SnowballAimCFG
 local alive = true
 local restored = {}
+local connections = {}
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -36,13 +55,24 @@ local function hasActiveMap()
     return ingame ~= nil and ingame:FindFirstChild("Map") ~= nil
 end
 
+local function roleFolders()
+    local pf = Workspace:FindFirstChild("Players")
+    if not pf then return nil, nil end
+    return pf:FindFirstChild("Survivors"), pf:FindFirstChild("Killers")
+end
+
 local function isInMatch(char)
     if not (char and char.Parent and hasActiveMap()) then return false end
-    local pf = Workspace:FindFirstChild("Players")
-    if not pf then return false end
-    local surv = pf:FindFirstChild("Survivors")
-    local kill = pf:FindFirstChild("Killers")
+    local surv, kill = roleFolders()
     return (surv ~= nil and char:IsDescendantOf(surv)) or (kill ~= nil and char:IsDescendantOf(kill))
+end
+
+local function heldToolNames(char)
+    local names = {}
+    for _, child in ipairs(char:GetChildren()) do
+        if child:IsA("Tool") then names[#names + 1] = child.Name end
+    end
+    return names
 end
 
 local function isHoldingSnowball(char)
@@ -50,8 +80,8 @@ local function isHoldingSnowball(char)
     for _, child in ipairs(char:GetChildren()) do
         if child:IsA("Tool") then
             local n = child.Name:lower()
-            if n:find("snow", 1, true) or n:find("ball", 1, true) then
-                return true
+            for _, pat in ipairs(cfg.ToolPatterns) do
+                if n:find(pat, 1, true) then return true end
             end
         end
     end
@@ -59,7 +89,7 @@ local function isHoldingSnowball(char)
 end
 
 local function isActive()
-    if not alive then return false end
+    if not alive or not cfg.Enabled then return false end
     local char = LocalPlayer.Character
     if not char then return false end
     if cfg.LobbyOnly and isInMatch(char) then return false end
@@ -77,16 +107,33 @@ local function hasLOS(origin, targetPos, targetChar)
     if not cfg.WallCheck then return true end
     local diff = targetPos - origin
     if diff.Magnitude < 1 then return true end
-    rayParams.FilterDescendantsInstances = { LocalPlayer.Character, targetChar }
+    rayParams.FilterDescendantsInstances = { LocalPlayer.Character, targetChar, Workspace.CurrentCamera }
     return Workspace:Raycast(origin, diff, rayParams) == nil
 end
 
 local function getTargetPart(char)
-    local p = char:FindFirstChild(cfg.TargetPart or "Head") or char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+    local p = char:FindFirstChild(cfg.TargetPart or "Head")
+        or char:FindFirstChild("Head")
+        or char:FindFirstChild("HumanoidRootPart")
+        or char.PrimaryPart
     return (p and p:IsA("BasePart")) and p or nil
 end
 
-local function getBestTarget()
+local function roleAllowed(char, matchActive, surv, kill)
+    if not matchActive then return true end
+    local isSurv = surv ~= nil and char:IsDescendantOf(surv)
+    local isKill = kill ~= nil and char:IsDescendantOf(kill)
+    if not (isSurv or isKill) then return false end -- spectator / not in the match
+    local mode = cfg.TargetMode
+    if mode == "Survivors" then return isSurv end
+    if mode == "Killers" then return isKill end
+    return true
+end
+
+local cache = { t = 0, pos = nil, part = nil }
+local lastChar = nil
+
+local function computeBestTarget()
     local myChar = LocalPlayer.Character
     local myRoot = myChar and (myChar:FindFirstChild("Head") or myChar:FindFirstChild("HumanoidRootPart"))
     local cam = Workspace.CurrentCamera
@@ -96,29 +143,36 @@ local function getBestTarget()
     local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
     local myPos = myRoot.Position
     local maxRange = cfg.MaxRange or 160
-    local maxFOV = cfg.MaxFOV or 320
-    local checkLobby = cfg.LobbyOnly
+    local matchActive = hasActiveMap()
+    local surv, kill = roleFolders()
 
-    local bestPart, bestChar, bestScore = nil, nil, math.huge
+    local bestPart, bestChar, bestDist = nil, nil, math.huge
+    local keepPart, keepDist = nil, nil
 
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer then
             local char = plr.Character
-            if char and char.Parent and (not checkLobby or not isInMatch(char)) then
+            if char and char.Parent and roleAllowed(char, matchActive, surv, kill) then
                 local hum = char:FindFirstChildOfClass("Humanoid")
                 local part = (not hum or hum.Health > 0) and getTargetPart(char) or nil
                 if part then
-                    local dist = (part.Position - myPos).Magnitude
+                    local pos = part.Position
+                    local dist = (pos - myPos).Magnitude
                     if dist > 0.5 and dist <= maxRange then
-                        local sp, onScreen = cam:WorldToViewportPoint(part.Position)
-                        if onScreen and sp.Z > 0 then
-                            local fovDist = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-                            if fovDist <= maxFOV then
-                                local score = fovDist * 0.75 + dist * 0.35 + (hasLOS(myPos, part.Position, char) and 0 or 500)
-                                if score < bestScore then
-                                    bestScore, bestPart, bestChar = score, part, char
-                                end
+                        local ok = true
+                        if cfg.RequireOnScreen or cfg.UseFOV then
+                            local sp, onScreen = cam:WorldToViewportPoint(pos)
+                            if cfg.RequireOnScreen and not (onScreen and sp.Z > 0) then
+                                ok = false
+                            elseif cfg.UseFOV and (Vector2.new(sp.X, sp.Y) - center).Magnitude > (cfg.MaxFOV or 500) then
+                                ok = false
                             end
+                        end
+                        if ok and hasLOS(myPos, pos, char) then
+                            if dist < bestDist then
+                                bestDist, bestPart, bestChar = dist, part, char
+                            end
+                            if char == lastChar then keepPart, keepDist = part, dist end
                         end
                     end
                 end
@@ -126,20 +180,35 @@ local function getBestTarget()
         end
     end
 
-    if not bestPart then return nil, nil end
+    if not bestPart then
+        lastChar = nil
+        return nil, nil
+    end
+
+    if keepPart and keepDist <= bestDist * (cfg.Stickiness or 1) then
+        bestPart, bestChar, bestDist = keepPart, lastChar, keepDist
+    end
+    lastChar = bestChar
 
     local aimPos = bestPart.Position
     if cfg.Prediction then
         local root = bestChar:FindFirstChild("HumanoidRootPart") or bestPart
         local vel = root.AssemblyLinearVelocity
         if vel.Magnitude > 100 then vel = Vector3.zero end
-        local dist = (aimPos - myPos).Magnitude
-        local t = math.clamp((dist / math.max(20, cfg.ProjectileSpeed or 120)) + (getPing() * 0.5), 0, 1)
+        local t = math.clamp((bestDist / math.max(20, cfg.ProjectileSpeed or 120)) + (getPing() * 0.5), 0, 1)
         local drop = 0.5 * (cfg.GravityComp or 0) * t * t
         aimPos = aimPos + Vector3.new(vel.X * t, (vel.Y * t * 0.35) + drop, vel.Z * t)
     end
 
     return aimPos, bestPart
+end
+
+local function getBestTarget()
+    local now = os.clock()
+    if now - cache.t < 0.02 then return cache.pos, cache.part end
+    local pos, part = computeBestTarget()
+    cache.t, cache.pos, cache.part = now, pos, part
+    return pos, part
 end
 
 pcall(function()
@@ -153,9 +222,16 @@ pcall(function()
         end)
         local oldInvoke = okCb and orig or nil
         rf.OnClientInvoke = function(req, ...)
-            if req == "GetMousePosition" and isActive() then
-                local pos = getBestTarget()
-                if pos then return pos end
+            if req == "GetMousePosition" then
+                if cfg.Debug then
+                    local c = LocalPlayer.Character
+                    print("[SnowAim] GetMousePosition | active:", isActive(), "| tools:",
+                        c and table.concat(heldToolNames(c), ", ") or "-")
+                end
+                if isActive() then
+                    local pos = getBestTarget()
+                    if pos then return pos end
+                end
             end
             if oldInvoke then return oldInvoke(req, ...) end
         end
@@ -209,7 +285,8 @@ pcall(function()
     if not utilInst then return end
     local util = require(utilInst)
     if type(util) == "table" and type(util.GetPlayerMousePosition) == "function" then
-        local origUtil = util.GetPlayerMousePosition
+        local target = util.GetPlayerMousePosition
+        local origUtil = target
         local function hooked(self, plr, ...)
             if (plr == nil or plr == LocalPlayer) and isActive() then
                 local pos = getBestTarget()
@@ -218,14 +295,14 @@ pcall(function()
             return origUtil(self, plr, ...)
         end
         if typeof(hookfunction) == "function" then
-            local okH, oldFn = pcall(hookfunction, origUtil, hooked)
+            local okH, oldFn = pcall(hookfunction, target, hooked)
             if okH and type(oldFn) == "function" then
                 origUtil = oldFn
-                restored[#restored + 1] = function() pcall(hookfunction, util.GetPlayerMousePosition, oldFn) end
+                restored[#restored + 1] = function() pcall(hookfunction, target, oldFn) end
             end
         else
             util.GetPlayerMousePosition = hooked
-            restored[#restored + 1] = function() util.GetPlayerMousePosition = origUtil end
+            restored[#restored + 1] = function() util.GetPlayerMousePosition = target end
         end
     end
 end)
@@ -247,8 +324,178 @@ pcall(function()
     end
 end)
 
+local espFolder = Instance.new("Folder")
+espFolder.Name = tostring(math.random(1e6, 9e6))
+do
+    local parent = (typeof(gethui) == "function" and gethui()) or CoreGui
+    local okP = pcall(function() espFolder.Parent = parent end)
+    if not okP then espFolder.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+end
+
+-- Snow Pile prompts are ProximityPrompts (ObjectText "Snow Pile (N)", ActionText "Scoop"): assumed from a screenshot.
+local prompts = {}  -- [ProximityPrompt] = { conn, pile, part, adornee, hl }
+local piles = {}    -- [ProximityPrompt] = entry (only Snow Pile prompts)
+
+local function isSnowPile(p)
+    return (p.ObjectText or ""):lower():find("snow pile", 1, true) ~= nil
+end
+
+local function resolveParts(p)
+    local par = p.Parent
+    if not par then return nil end
+    local part
+    if par:IsA("Attachment") then
+        part = par.Parent
+    elseif par:IsA("BasePart") then
+        part = par
+    elseif par:IsA("Model") then
+        part = par.PrimaryPart or par:FindFirstChildWhichIsA("BasePart", true)
+    end
+    if not (part and part:IsA("BasePart")) then return nil end
+    local adornee = part
+    if par:IsA("Model") then
+        adornee = par
+    else
+        local anc = part.Parent
+        for _ = 1, 3 do
+            if not anc or anc == Workspace or not anc:IsA("Model") then break end
+            if anc.Name:lower():find("snow", 1, true) then adornee = anc break end
+            anc = anc.Parent
+        end
+    end
+    return part, adornee
+end
+
+local function destroyHighlight(e)
+    if e.hl then e.hl:Destroy() e.hl = nil end
+end
+
+local function evaluate(p)
+    local e = prompts[p]
+    if not e then return end
+    local now = isSnowPile(p)
+    if now and not e.pile then
+        e.pile = true
+        piles[p] = e
+    elseif not now and e.pile then
+        e.pile = false
+        piles[p] = nil
+        destroyHighlight(e)
+    end
+end
+
+local function registerPrompt(p)
+    if not p:IsA("ProximityPrompt") or prompts[p] then return end
+    local e = {}
+    prompts[p] = e
+    e.conn = p:GetPropertyChangedSignal("ObjectText"):Connect(function() evaluate(p) end)
+    evaluate(p)
+end
+
+local function dropEntry(p)
+    local e = prompts[p]
+    if not e then return end
+    if e.conn then e.conn:Disconnect() end
+    destroyHighlight(e)
+    piles[p] = nil
+    prompts[p] = nil
+end
+
+local espHidden = true
+local function hideAll()
+    if espHidden then return end
+    espHidden = true
+    for _, e in pairs(piles) do
+        if e.hl then e.hl.Enabled = false end
+    end
+end
+
+local function makeHighlight()
+    local esp = cfg.Esp
+    local hl = Instance.new("Highlight")
+    hl.Name = "x"
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.FillColor = esp.FillColor
+    hl.FillTransparency = esp.FillTransparency
+    hl.OutlineColor = esp.OutlineColor
+    hl.OutlineTransparency = 0
+    hl.Parent = espFolder
+    return hl
+end
+
+local function updateEsp()
+    local esp = cfg.Esp
+    local myChar = LocalPlayer.Character
+    local root = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not (esp.Enabled and root and isInMatch(myChar)) then
+        hideAll()
+        return
+    end
+    espHidden = false
+    local origin = root.Position
+
+    local list = {}
+    for p, e in pairs(piles) do
+        if p.Parent and p.Enabled then
+            if not (e.part and e.part.Parent) then
+                e.part, e.adornee = resolveParts(p)
+            end
+            if e.part then
+                local d = (e.part.Position - origin).Magnitude
+                if d <= esp.MaxDistance then list[#list + 1] = { e = e, d = d } end
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.d < b.d end)
+
+    -- Roblox only renders ~31 Highlights at once: show the nearest ones.
+    local shown = {}
+    for i = 1, math.min(#list, esp.MaxHighlights) do
+        local e = list[i].e
+        if not e.hl then e.hl = makeHighlight() end
+        if e.hl.Adornee ~= e.adornee then e.hl.Adornee = e.adornee end
+        e.hl.Enabled = true
+        shown[e] = true
+    end
+    for _, e in pairs(piles) do
+        if e.hl and not shown[e] then e.hl.Enabled = false end
+    end
+end
+
+for _, d in ipairs(Workspace:GetDescendants()) do registerPrompt(d) end
+connections[#connections + 1] = Workspace.DescendantAdded:Connect(registerPrompt)
+connections[#connections + 1] = Workspace.DescendantRemoving:Connect(function(d)
+    if prompts[d] then dropEntry(d) end
+end)
+
+local acc = 0
+connections[#connections + 1] = RunService.Heartbeat:Connect(function(dt)
+    acc = acc + dt
+    if acc < (cfg.Esp.UpdateInterval or 0.25) then return end
+    acc = 0
+    pcall(updateEsp)
+end)
+
+-- Diagnostic: lists prompts within 30 studs of you (to find the real pile path).
+env.SnowDump = function()
+    local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not myRoot then print("[SnowDump] no character") return end
+    for p, e in pairs(prompts) do
+        local part = resolveParts(p)
+        if part and (part.Position - myRoot.Position).Magnitude <= 30 then
+            print("[SnowDump]", p:GetFullName(), "| Object:", p.ObjectText, "| Action:", p.ActionText,
+                "| Enabled:", p.Enabled, "| matched Snow Pile:", e.pile == true)
+        end
+    end
+end
+
 env.__SnowballAimCleanup = function()
     alive = false
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    table.clear(connections)
+    for p in pairs(prompts) do pcall(dropEntry, p) end
+    pcall(function() espFolder:Destroy() end)
     for _, fn in ipairs(restored) do pcall(fn) end
     table.clear(restored)
+    env.SnowDump = nil
 end
